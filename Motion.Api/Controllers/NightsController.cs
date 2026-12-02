@@ -12,12 +12,16 @@ public record CreateNightRequest(string Title, string? Vibe, string? Spot, strin
                                  string? Note, string Alias, string? Icon);
 public record JoinNightRequest(string Alias, string? Icon);
 public record SetStatusRequest(string Status);
+public record ProposeSpotRequest(string Name, string? Area, string? Note);
+public record CastVoteRequest(Guid ProposalId);
 
 [ApiController]
 [Route("api/nights")]
 public class NightsController(MotionDbContext db, GuestTokenService tokens) : ControllerBase
 {
     private const string CodeChars = "abcdefghjkmnpqrstuvwxyz23456789";
+
+    // ================= STEP 3: create, join, read =================
 
     // POST /api/nights : start a night, become its host
     [HttpPost]
@@ -124,6 +128,8 @@ public class NightsController(MotionDbContext db, GuestTokenService tokens) : Co
         });
     }
 
+    // ================= STEP 4: status and feed =================
+
     // PUT /api/nights/{code}/status : change MY status
     [Authorize]
     [HttpPut("{code}/status")]
@@ -184,7 +190,197 @@ public class NightsController(MotionDbContext db, GuestTokenService tokens) : Co
         }));
     }
 
-    // ---- helpers ----
+    // ================= STEP 5: proposals, voting, closing =================
+
+    // POST /api/nights/{code}/proposals : suggest the next spot
+    [Authorize]
+    [HttpPost("{code}/proposals")]
+    public async Task<IActionResult> Propose(string code, ProposeSpotRequest req)
+    {
+        var (night, me) = await Resolve(code);
+        if (night is null || me is null) return NotFound(new { error = "Night not found." });
+        if (night.Status != NightStatus.Live)
+            return BadRequest(new { error = "This night has ended." });
+        if (string.IsNullOrWhiteSpace(req.Name))
+            return BadRequest(new { error = "Give the spot a name." });
+
+        var name = Clip(req.Name, 60)!;
+
+        // One open vote per night. The first proposal starts it.
+        var poll = await db.Polls.FirstOrDefaultAsync(p =>
+            p.NightId == night.Id && p.Status == PollStatus.Open);
+
+        // The old vote ran out of time: close it, so this proposal starts a new one
+        if (poll is not null && poll.ClosesAt <= DateTime.UtcNow)
+        {
+            await ClosePoll(night, poll);
+            poll = null;
+        }
+
+        if (poll is null)
+        {
+            poll = new Poll { NightId = night.Id, ClosesAt = DateTime.UtcNow.AddMinutes(10) };
+            db.Polls.Add(poll);
+        }
+        else
+        {
+            var spots = await db.Proposals.Where(p => p.PollId == poll.Id)
+                .Select(p => p.Name).ToListAsync();
+            if (spots.Count >= 6)
+                return BadRequest(new { error = "That vote already has 6 spots." });
+            if (spots.Any(s => s.Equals(name, StringComparison.OrdinalIgnoreCase)))
+                return Conflict(new { error = "That spot is already in the vote." });
+        }
+
+        var proposal = new Proposal
+        {
+            PollId = poll.Id,
+            NightId = night.Id,
+            Name = name,
+            Area = Clip(req.Area, 60),
+            Note = Clip(req.Note, 120),
+            ProposedByMemberId = me.Id
+        };
+        db.Proposals.Add(proposal);
+        db.Events.Add(new NightEvent
+        {
+            NightId = night.Id,
+            MemberId = me.Id,
+            Kind = "spot_proposed",
+            PayloadJson = JsonSerializer.Serialize(new { spot = name })
+        });
+        night.LastActivityAt = DateTime.UtcNow;
+        await db.SaveChangesAsync();
+
+        return Ok(new { pollId = poll.Id, proposalId = proposal.Id, spot = name, closesAt = poll.ClosesAt });
+    }
+
+    // GET /api/nights/{code}/poll : the current vote and its spots
+    [Authorize]
+    [HttpGet("{code}/poll")]
+    public async Task<IActionResult> CurrentPoll(string code)
+    {
+        var (night, me) = await Resolve(code);
+        if (night is null || me is null) return NotFound(new { error = "Night not found." });
+
+        var poll = await db.Polls.Where(p => p.NightId == night.Id)
+            .OrderByDescending(p => p.CreatedAt).FirstOrDefaultAsync();
+        if (poll is null) return Ok(new { poll = (object?)null });
+
+        // Time is up: close it now and pick the winner
+        if (poll.Status == PollStatus.Open && poll.ClosesAt <= DateTime.UtcNow)
+            await ClosePoll(night, poll);
+
+        var spots = await db.Proposals.Where(p => p.PollId == poll.Id)
+            .OrderBy(p => p.CreatedAt).ToListAsync();
+        var counts = await db.Votes.Where(v => v.PollId == poll.Id)
+            .GroupBy(v => v.ProposalId)
+            .Select(g => new { Id = g.Key, N = g.Count() })
+            .ToDictionaryAsync(x => x.Id, x => x.N);
+        var people = await db.Members.Where(m => m.NightId == night.Id)
+            .ToDictionaryAsync(m => m.Id);
+        var mine = await db.Votes.FindAsync(poll.Id, me.Id);
+
+        return Ok(new
+        {
+            poll = new
+            {
+                poll.Id,
+                status = poll.Status.ToString(),
+                poll.ClosesAt,
+                poll.WinnerProposalId,
+                yourVote = mine?.ProposalId,
+                spots = spots.Select(s => new
+                {
+                    s.Id, s.Name, s.Area, s.Note,
+                    votes = counts.GetValueOrDefault(s.Id),
+                    proposedBy = people.TryGetValue(s.ProposedByMemberId, out var who) ? who.Alias : null
+                })
+            }
+        });
+    }
+
+    // POST /api/nights/{code}/votes : cast, or change, MY vote
+    [Authorize]
+    [HttpPost("{code}/votes")]
+    public async Task<IActionResult> CastVote(string code, CastVoteRequest req)
+    {
+        var (night, me) = await Resolve(code);
+        if (night is null || me is null) return NotFound(new { error = "Night not found." });
+        if (night.Status != NightStatus.Live)
+            return BadRequest(new { error = "This night has ended." });
+
+        var poll = await db.Polls.FirstOrDefaultAsync(p =>
+            p.NightId == night.Id && p.Status == PollStatus.Open);
+        if (poll is null) return BadRequest(new { error = "There is no open vote." });
+
+        if (poll.ClosesAt <= DateTime.UtcNow)
+        {
+            await ClosePoll(night, poll);
+            return BadRequest(new { error = "Voting has closed." });
+        }
+
+        var proposal = await db.Proposals.FirstOrDefaultAsync(p =>
+            p.Id == req.ProposalId && p.PollId == poll.Id);
+        if (proposal is null)
+            return NotFound(new { error = "That spot is not in this vote." });
+
+        // One vote per person: update it if it exists, otherwise create it
+        var vote = await db.Votes.FindAsync(poll.Id, me.Id);
+        var isChange = vote is not null;
+        if (vote is null)
+        {
+            vote = new Vote { PollId = poll.Id, MemberId = me.Id, ProposalId = proposal.Id };
+            db.Votes.Add(vote);
+        }
+        else
+        {
+            vote.ProposalId = proposal.Id;
+            vote.UpdatedAt = DateTime.UtcNow;
+        }
+
+        db.Events.Add(new NightEvent
+        {
+            NightId = night.Id,
+            MemberId = me.Id,
+            Kind = isChange ? "vote_changed" : "vote_cast",
+            PayloadJson = JsonSerializer.Serialize(new { spot = proposal.Name })
+        });
+        night.LastActivityAt = DateTime.UtcNow;
+        await db.SaveChangesAsync();
+
+        var tally = await db.Votes.Where(v => v.PollId == poll.Id)
+            .GroupBy(v => v.ProposalId)
+            .Select(g => new { proposalId = g.Key, votes = g.Count() })
+            .ToListAsync();
+
+        return Ok(new { pollId = poll.Id, yourVote = proposal.Id, tally });
+    }
+
+    // POST /api/nights/{code}/poll/close : the host closes the vote now
+    [Authorize]
+    [HttpPost("{code}/poll/close")]
+    public async Task<IActionResult> ClosePollNow(string code)
+    {
+        var (night, me) = await Resolve(code);
+        if (night is null || me is null) return NotFound(new { error = "Night not found." });
+        if (me.Role != MemberRole.Host)
+            return StatusCode(403, new { error = "Only the host can close the vote." });
+
+        var poll = await db.Polls.FirstOrDefaultAsync(p =>
+            p.NightId == night.Id && p.Status == PollStatus.Open);
+        if (poll is null) return BadRequest(new { error = "There is no open vote." });
+
+        var winner = await ClosePoll(night, poll);
+        return Ok(new
+        {
+            status = "Closed",
+            winner = winner is null ? null : new { winner.Id, winner.Name },
+            spot = night.CurrentSpot
+        });
+    }
+
+    // ================= helpers =================
 
     // Reads the guest id out of the token, if there is a valid one
     private Guid? CurrentGuestId()
@@ -206,6 +402,49 @@ public class NightsController(MotionDbContext db, GuestTokenService tokens) : Co
         var me = await db.Members.FirstOrDefaultAsync(m =>
             m.NightId == night.Id && m.GuestId == guestId);
         return me is null ? (null, null) : (night, me);
+    }
+
+    // Counts the votes, picks the winner, and closes the poll.
+    // Returns the winning spot, or null if nobody voted.
+    private async Task<Proposal?> ClosePoll(Night night, Poll poll)
+    {
+        var votes = await db.Votes.Where(v => v.PollId == poll.Id).ToListAsync();
+        var spots = await db.Proposals.Where(p => p.PollId == poll.Id)
+            .OrderBy(p => p.CreatedAt).ToListAsync();
+
+        Proposal? winner = null;
+        if (votes.Count > 0)
+        {
+            var counts = votes.GroupBy(v => v.ProposalId).ToDictionary(g => g.Key, g => g.Count());
+            var top = counts.Values.Max();
+            var leaders = spots.Where(s => counts.GetValueOrDefault(s.Id) == top).ToList();
+
+            if (leaders.Count == 1)
+            {
+                winner = leaders[0];
+            }
+            else
+            {
+                // Tie: the host's vote decides if it is for a leader, otherwise the earliest spot
+                var host = await db.Members.FirstOrDefaultAsync(m =>
+                    m.NightId == night.Id && m.Role == MemberRole.Host);
+                var hostVote = host is null ? null : votes.FirstOrDefault(v => v.MemberId == host.Id);
+                winner = leaders.FirstOrDefault(s => s.Id == hostVote?.ProposalId) ?? leaders[0];
+            }
+        }
+
+        poll.Status = PollStatus.Closed;
+        poll.WinnerProposalId = winner?.Id;
+        if (winner is not null) night.CurrentSpot = winner.Name;
+        db.Events.Add(new NightEvent
+        {
+            NightId = night.Id,
+            Kind = "poll_closed",
+            PayloadJson = JsonSerializer.Serialize(new { spot = winner?.Name })
+        });
+        night.LastActivityAt = DateTime.UtcNow;
+        await db.SaveChangesAsync();
+        return winner;
     }
 
     private async Task<string> NewCode()
