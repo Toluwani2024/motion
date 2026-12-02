@@ -5,6 +5,8 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Motion.Api.Data;
 using Motion.Api.Services;
+using Microsoft.AspNetCore.SignalR;
+using Motion.Api.Hubs;
 
 namespace Motion.Api.Controllers;
 
@@ -17,7 +19,7 @@ public record CastVoteRequest(Guid ProposalId);
 
 [ApiController]
 [Route("api/nights")]
-public class NightsController(MotionDbContext db, GuestTokenService tokens) : ControllerBase
+public class NightsController(MotionDbContext db, GuestTokenService tokens, IHubContext<NightHub> hub) : ControllerBase
 {
     private const string CodeChars = "abcdefghjkmnpqrstuvwxyz23456789";
 
@@ -90,6 +92,7 @@ public class NightsController(MotionDbContext db, GuestTokenService tokens) : Co
                 existing.Alias = alias;
                 existing.Icon = icon;
                 await db.SaveChangesAsync();
+                await Notify(night.Id, "member_updated");
                 return Ok(new { nightId = night.Id, memberId = existing.Id,
                                 token = tokens.Create(guestId), rejoined = true });
             }
@@ -101,6 +104,7 @@ public class NightsController(MotionDbContext db, GuestTokenService tokens) : Co
         night.LastActivityAt = DateTime.UtcNow;
         await db.SaveChangesAsync();
 
+        await Notify(night.Id, "member_joined");
         return Ok(new { nightId = night.Id, memberId = member.Id,
                         token = tokens.Create(guestId), rejoined = false });
     }
@@ -157,6 +161,7 @@ public class NightsController(MotionDbContext db, GuestTokenService tokens) : Co
         });
         await db.SaveChangesAsync();
 
+        await Notify(night.Id, "status_changed");
         return Ok(new { memberId = me.Id, status = status.ToString() });
     }
 
@@ -252,6 +257,7 @@ public class NightsController(MotionDbContext db, GuestTokenService tokens) : Co
         night.LastActivityAt = DateTime.UtcNow;
         await db.SaveChangesAsync();
 
+        await Notify(night.Id, "spot_proposed");
         return Ok(new { pollId = poll.Id, proposalId = proposal.Id, spot = name, closesAt = poll.ClosesAt });
     }
 
@@ -354,6 +360,7 @@ public class NightsController(MotionDbContext db, GuestTokenService tokens) : Co
             .Select(g => new { proposalId = g.Key, votes = g.Count() })
             .ToListAsync();
 
+        await Notify(night.Id, isChange ? "vote_changed" : "vote_cast");
         return Ok(new { pollId = poll.Id, yourVote = proposal.Id, tally });
     }
 
@@ -381,6 +388,17 @@ public class NightsController(MotionDbContext db, GuestTokenService tokens) : Co
     }
 
     // ================= helpers =================
+
+    // Tells everyone in this night's room that something changed.
+    // A failed signal must never break the request that caused it.
+    private async Task Notify(Guid nightId, string kind)
+    {
+        try
+        {
+            await hub.Clients.Group(NightHub.Group(nightId)).SendAsync("nightChanged", new { kind });
+        }
+        catch { /* the next refetch will catch the phone up */ }
+    }
 
     // Reads the guest id out of the token, if there is a valid one
     private Guid? CurrentGuestId()
@@ -444,6 +462,7 @@ public class NightsController(MotionDbContext db, GuestTokenService tokens) : Co
         });
         night.LastActivityAt = DateTime.UtcNow;
         await db.SaveChangesAsync();
+        await Notify(night.Id, "poll_closed");
         return winner;
     }
 

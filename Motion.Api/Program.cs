@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using Motion.Api.Data;
+using Motion.Api.Hubs;          // NEW
 using Motion.Api.Services;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -29,8 +30,25 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
             IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey)),
             ValidateLifetime = true
         };
+
+        // NEW: live connections send the token in the address, not in a header
+        options.Events = new JwtBearerEvents
+        {
+            OnMessageReceived = context =>
+            {
+                var token = context.Request.Query["access_token"];
+                if (!string.IsNullOrEmpty(token) &&
+                    context.HttpContext.Request.Path.StartsWithSegments("/hubs"))
+                {
+                    context.Token = token;
+                }
+                return Task.CompletedTask;
+            }
+        };
     });
 builder.Services.AddAuthorization();
+
+builder.Services.AddSignalR();   // NEW
 
 builder.Services.AddControllers();
 builder.Services.AddOpenApi();
@@ -46,51 +64,6 @@ app.UseHttpsRedirection();
 app.UseAuthentication();   // must come before UseAuthorization
 app.UseAuthorization();
 app.MapControllers();
+app.MapHub<NightHub>("/hubs/night");   // NEW
 
 app.Run();
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-// using Microsoft.EntityFrameworkCore;
-// using Motion.Api.Data;
-
-// var builder = WebApplication.CreateBuilder(args);
-// builder.Services.AddDbContext<MotionDbContext>(options =>
-//     options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
-// // Add services to the container.
-
-// builder.Services.AddControllers();
-// // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
-// builder.Services.AddOpenApi();
-
-// var app = builder.Build();
-
-// // Configure the HTTP request pipeline.
-// if (app.Environment.IsDevelopment())
-// {
-//     app.MapOpenApi();
-// }
-
-// app.UseHttpsRedirection();
-
-// app.UseAuthorization();
-
-// app.MapControllers();
-
-// app.Run();
