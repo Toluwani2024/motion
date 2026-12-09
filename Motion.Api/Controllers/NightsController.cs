@@ -141,13 +141,15 @@ public class NightsController(MotionDbContext db, GuestTokenService tokens, IHub
     {
         var (night, me) = await Resolve(code);
         if (night is null || me is null) return NotFound(new { error = "Night not found." });
-        if (night.Status != NightStatus.Live)
-            return BadRequest(new { error = "This night has ended." });
 
         // accepts: coming, maybe, staying_put, home_safe (any capitalization)
         var raw = (req.Status ?? "").Replace("_", "");
         if (!Enum.TryParse<MemberStatus>(raw, true, out var status) || !Enum.IsDefined(status))
             return BadRequest(new { error = "Status must be coming, maybe, staying_put or home_safe." });
+
+        // After the host ends the night, people can still tell the group they got home
+        if (night.Status != NightStatus.Live && status != MemberStatus.HomeSafe)
+            return BadRequest(new { error = "This night has ended. You can still mark yourself home safe." });
 
         me.Status = status;
         me.HomeAt = status == MemberStatus.HomeSafe ? DateTime.UtcNow : null;
@@ -384,6 +386,64 @@ public class NightsController(MotionDbContext db, GuestTokenService tokens, IHub
             status = "Closed",
             winner = winner is null ? null : new { winner.Id, winner.Name },
             spot = night.CurrentSpot
+        });
+    }
+
+    // ================= STEP 7: safety, ending, cleanup =================
+
+    // GET /api/nights/{code}/safety : who is home safe, who is still out
+    [Authorize]
+    [HttpGet("{code}/safety")]
+    public async Task<IActionResult> Safety(string code)
+    {
+        var (night, me) = await Resolve(code);
+        if (night is null || me is null) return NotFound(new { error = "Night not found." });
+
+        var members = await db.Members.Where(m => m.NightId == night.Id)
+            .OrderBy(m => m.JoinedAt).ToListAsync();
+
+        var home = members.Where(m => m.Status == MemberStatus.HomeSafe).ToList();
+        var stillOut = members.Where(m => m.Status != MemberStatus.HomeSafe).ToList();
+
+        return Ok(new
+        {
+            total = members.Count,
+            homeCount = home.Count,
+            everyoneHome = members.Count > 0 && stillOut.Count == 0,
+            home = home.Select(m => new { m.Id, m.Alias, m.Icon, m.HomeAt }),
+            stillOut = stillOut.Select(m => new { m.Id, m.Alias, m.Icon, status = m.Status.ToString() })
+        });
+    }
+
+    // POST /api/nights/{code}/end : the host ends the night
+    [Authorize]
+    [HttpPost("{code}/end")]
+    public async Task<IActionResult> EndNight(string code)
+    {
+        var (night, me) = await Resolve(code);
+        if (night is null || me is null) return NotFound(new { error = "Night not found." });
+        if (me.Role != MemberRole.Host)
+            return StatusCode(403, new { error = "Only the host can end the night." });
+        if (night.Status == NightStatus.Ended)
+            return BadRequest(new { error = "This night has already ended." });
+
+        // Settle any vote that is still open, so the winner is recorded
+        var poll = await db.Polls.FirstOrDefaultAsync(p =>
+            p.NightId == night.Id && p.Status == PollStatus.Open);
+        if (poll is not null) await ClosePoll(night, poll);
+
+        night.Status = NightStatus.Ended;
+        night.LastActivityAt = DateTime.UtcNow;
+        db.Events.Add(new NightEvent { NightId = night.Id, MemberId = me.Id, Kind = "night_ended" });
+        await db.SaveChangesAsync();
+
+        var members = await db.Members.Where(m => m.NightId == night.Id).ToListAsync();
+        await Notify(night.Id, "night_ended");
+        return Ok(new
+        {
+            status = "Ended",
+            homeCount = members.Count(m => m.Status == MemberStatus.HomeSafe),
+            total = members.Count
         });
     }
 

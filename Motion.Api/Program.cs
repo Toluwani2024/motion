@@ -3,7 +3,7 @@ using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using Motion.Api.Data;
-using Motion.Api.Hubs;          // NEW
+using Motion.Api.Hubs;
 using Motion.Api.Services;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -31,7 +31,7 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
             ValidateLifetime = true
         };
 
-        // NEW: live connections send the token in the address, not in a header
+        // Live connections send the token in the address, not in a header
         options.Events = new JwtBearerEvents
         {
             OnMessageReceived = context =>
@@ -48,7 +48,9 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     });
 builder.Services.AddAuthorization();
 
-builder.Services.AddSignalR();   // NEW
+// Live updates, and the job that ends and cleans up old nights
+builder.Services.AddSignalR();
+builder.Services.AddHostedService<NightCleanupService>();
 
 builder.Services.AddControllers();
 builder.Services.AddOpenApi();
@@ -64,6 +66,6 @@ app.UseHttpsRedirection();
 app.UseAuthentication();   // must come before UseAuthorization
 app.UseAuthorization();
 app.MapControllers();
-app.MapHub<NightHub>("/hubs/night");   // NEW
+app.MapHub<NightHub>("/hubs/night");
 
 app.Run();
