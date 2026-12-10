@@ -1,5 +1,8 @@
+using System.Security.Claims;
 using System.Text;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using Motion.Api.Data;
@@ -7,6 +10,9 @@ using Motion.Api.Hubs;
 using Motion.Api.Services;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Requests bigger than 16 KB are refused (nobody needs more to create a night)
+builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 16 * 1024);
 
 // Database
 builder.Services.AddDbContext<MotionDbContext>(options =>
@@ -48,6 +54,55 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     });
 builder.Services.AddAuthorization();
 
+// Limits against spam. Loose while developing, strict in production.
+// Each one can be overridden, for example: RateLimits__CreatePerHour=3 dotnet run
+var isDev = builder.Environment.IsDevelopment();
+var createPerHour = builder.Configuration.GetValue<int?>("RateLimits:CreatePerHour") ?? (isDev ? 200 : 10);
+var joinPerMinute = builder.Configuration.GetValue<int?>("RateLimits:JoinPerMinute") ?? (isDev ? 300 : 30);
+var perMinute     = builder.Configuration.GetValue<int?>("RateLimits:PerMinute")     ?? 120;
+
+static string Ip(HttpContext ctx) => ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+
+builder.Services.AddRateLimiter(o =>
+{
+    o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    o.OnRejected = async (context, ct) =>
+    {
+        context.HttpContext.Response.ContentType = "application/json";
+        await context.HttpContext.Response.WriteAsync(
+            "{\"error\":\"Too many requests. Please wait a moment and try again.\"}", ct);
+    };
+
+    // Everyone: counted per person (their token), or per IP address if they have none
+    o.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
+    {
+        var who = ctx.User.FindFirst("sub")?.Value
+                  ?? ctx.User.FindFirst(ClaimTypes.NameIdentifier)?.Value
+                  ?? Ip(ctx);
+        return RateLimitPartition.GetFixedWindowLimiter(who, _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = perMinute,
+            Window = TimeSpan.FromMinutes(1)
+        });
+    });
+
+    // Creating nights: per IP address, per hour
+    o.AddPolicy("create-night", ctx => RateLimitPartition.GetFixedWindowLimiter(
+        Ip(ctx), _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = createPerHour,
+            Window = TimeSpan.FromHours(1)
+        }));
+
+    // Joining: per IP address, per minute (makes guessing share codes pointless)
+    o.AddPolicy("join-night", ctx => RateLimitPartition.GetFixedWindowLimiter(
+        Ip(ctx), _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = joinPerMinute,
+            Window = TimeSpan.FromMinutes(1)
+        }));
+});
+
 // Live updates, and the job that ends and cleans up old nights
 builder.Services.AddSignalR();
 builder.Services.AddHostedService<NightCleanupService>();
@@ -63,7 +118,8 @@ if (app.Environment.IsDevelopment())
 }
 
 app.UseHttpsRedirection();
-app.UseAuthentication();   // must come before UseAuthorization
+app.UseAuthentication();   // must come before the rate limiter, so it can see who is calling
+app.UseRateLimiter();
 app.UseAuthorization();
 app.MapControllers();
 app.MapHub<NightHub>("/hubs/night");

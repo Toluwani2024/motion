@@ -7,6 +7,7 @@ using Motion.Api.Data;
 using Motion.Api.Services;
 using Microsoft.AspNetCore.SignalR;
 using Motion.Api.Hubs;
+using Microsoft.AspNetCore.RateLimiting;
 
 namespace Motion.Api.Controllers;
 
@@ -26,6 +27,7 @@ public class NightsController(MotionDbContext db, GuestTokenService tokens, IHub
     // ================= STEP 3: create, join, read =================
 
     // POST /api/nights : start a night, become its host
+    [EnableRateLimiting("create-night")]
     [HttpPost]
     public async Task<IActionResult> Create(CreateNightRequest req)
     {
@@ -65,6 +67,7 @@ public class NightsController(MotionDbContext db, GuestTokenService tokens, IHub
 
     // POST /api/nights/{code}/join : a friend joins with an alias.
     // If the phone sends its saved token, it keeps its seat instead of making a second one.
+    [EnableRateLimiting("join-night")]
     [HttpPost("{code}/join")]
     public async Task<IActionResult> Join(string code, JoinNightRequest req)
     {
@@ -97,6 +100,10 @@ public class NightsController(MotionDbContext db, GuestTokenService tokens, IHub
                                 token = tokens.Create(guestId), rejoined = true });
             }
         }
+
+        // A night is for a group of friends, not a crowd (people already in can still come back)
+        if (await db.Members.CountAsync(m => m.NightId == night.Id) >= 50)
+            return Conflict(new { error = "This night is full (50 people)." });
 
         var member = new Member { NightId = night.Id, GuestId = guestId, Alias = alias, Icon = icon };
         db.Members.Add(member);
