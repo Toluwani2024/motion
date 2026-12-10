@@ -65,6 +65,33 @@ namespace Motion.Api.Migrations
                     b.ToTable("Members");
                 });
 
+            modelBuilder.Entity("Motion.Api.Data.MemberLocation", b =>
+                {
+                    b.Property<Guid>("MemberId")
+                        .HasColumnType("uuid");
+
+                    b.Property<double?>("AccuracyM")
+                        .HasColumnType("double precision");
+
+                    b.Property<double>("Lat")
+                        .HasColumnType("double precision");
+
+                    b.Property<double>("Lng")
+                        .HasColumnType("double precision");
+
+                    b.Property<Guid>("NightId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("MemberId");
+
+                    b.HasIndex("NightId");
+
+                    b.ToTable("Locations");
+                });
+
             modelBuilder.Entity("Motion.Api.Data.Night", b =>
                 {
                     b.Property<Guid>("Id")
@@ -247,6 +274,15 @@ namespace Motion.Api.Migrations
                         .IsRequired();
 
                     b.Navigation("Night");
+                });
+
+            modelBuilder.Entity("Motion.Api.Data.MemberLocation", b =>
+                {
+                    b.HasOne("Motion.Api.Data.Member", null)
+                        .WithOne()
+                        .HasForeignKey("Motion.Api.Data.MemberLocation", "MemberId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("Motion.Api.Data.NightEvent", b =>

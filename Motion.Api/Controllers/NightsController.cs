@@ -17,12 +17,14 @@ public record JoinNightRequest(string Alias, string? Icon);
 public record SetStatusRequest(string Status);
 public record ProposeSpotRequest(string Name, string? Area, string? Note);
 public record CastVoteRequest(Guid ProposalId);
+public record LocationRequest(double Lat, double Lng, double? AccuracyM);
 
 [ApiController]
 [Route("api/nights")]
 public class NightsController(MotionDbContext db, GuestTokenService tokens, IHubContext<NightHub> hub) : ControllerBase
 {
     private const string CodeChars = "abcdefghjkmnpqrstuvwxyz23456789";
+    private const int LocationLifetimeMinutes = 15;
 
     // ================= STEP 3: create, join, read =================
 
@@ -169,6 +171,10 @@ public class NightsController(MotionDbContext db, GuestTokenService tokens, IHub
             PayloadJson = JsonSerializer.Serialize(new { status = status.ToString() })
         });
         await db.SaveChangesAsync();
+
+        // Home safe means the night is over for this person: stop sharing their location
+        if (status == MemberStatus.HomeSafe)
+            await db.Locations.Where(l => l.MemberId == me.Id).ExecuteDeleteAsync();
 
         await Notify(night.Id, "status_changed");
         return Ok(new { memberId = me.Id, status = status.ToString() });
@@ -445,12 +451,97 @@ public class NightsController(MotionDbContext db, GuestTokenService tokens, IHub
         await db.SaveChangesAsync();
 
         var members = await db.Members.Where(m => m.NightId == night.Id).ToListAsync();
+        await db.Locations.Where(l => l.NightId == night.Id).ExecuteDeleteAsync();
         await Notify(night.Id, "night_ended");
         return Ok(new
         {
             status = "Ended",
             homeCount = members.Count(m => m.Status == MemberStatus.HomeSafe),
             total = members.Count
+        });
+    }
+
+    // ================= STEP 7D: opt-in location that expires =================
+
+    // PUT /api/nights/{code}/location : share MY location (sending it IS the opt-in)
+    [Authorize]
+    [HttpPut("{code}/location")]
+    public async Task<IActionResult> ShareLocation(string code, LocationRequest req)
+    {
+        var (night, me) = await Resolve(code);
+        if (night is null || me is null) return NotFound(new { error = "Night not found." });
+        if (night.Status != NightStatus.Live)
+            return BadRequest(new { error = "This night has ended." });
+        if (me.Status == MemberStatus.HomeSafe)
+            return BadRequest(new { error = "You are marked home safe, so location sharing is off." });
+        if (!double.IsFinite(req.Lat) || !double.IsFinite(req.Lng) ||
+            req.Lat is < -90 or > 90 || req.Lng is < -180 or > 180)
+            return BadRequest(new { error = "That is not a valid location." });
+
+        var loc = await db.Locations.FindAsync(me.Id);
+        if (loc is null)
+        {
+            loc = new MemberLocation { MemberId = me.Id, NightId = night.Id };
+            db.Locations.Add(loc);
+        }
+        loc.Lat = req.Lat;
+        loc.Lng = req.Lng;
+        loc.AccuracyM = req.AccuracyM is >= 0 ? req.AccuracyM : null;
+        loc.UpdatedAt = DateTime.UtcNow;
+        await db.SaveChangesAsync();
+
+        await Notify(night.Id, "location_updated");
+        return Ok(new { sharing = true, expiresInSeconds = LocationLifetimeMinutes * 60 });
+    }
+
+    // DELETE /api/nights/{code}/location : stop sharing, and wipe my point
+    [Authorize]
+    [HttpDelete("{code}/location")]
+    public async Task<IActionResult> StopSharing(string code)
+    {
+        var (night, me) = await Resolve(code);
+        if (night is null || me is null) return NotFound(new { error = "Night not found." });
+
+        await db.Locations.Where(l => l.MemberId == me.Id).ExecuteDeleteAsync();
+        await Notify(night.Id, "location_updated");
+        return Ok(new { sharing = false });
+    }
+
+    // GET /api/nights/{code}/locations : who is sharing right now (members only)
+    [Authorize]
+    [HttpGet("{code}/locations")]
+    public async Task<IActionResult> Locations(string code)
+    {
+        var (night, me) = await Resolve(code);
+        if (night is null || me is null) return NotFound(new { error = "Night not found." });
+
+        // Anything older than 15 minutes is treated as gone, even before the cleanup job runs
+        var cutoff = DateTime.UtcNow.AddMinutes(-LocationLifetimeMinutes);
+        var rows = new List<MemberLocation>();
+        if (night.Status == NightStatus.Live)
+            rows = await db.Locations.Where(l => l.NightId == night.Id && l.UpdatedAt > cutoff).ToListAsync();
+
+        var names = await db.Members.Where(m => m.NightId == night.Id).ToDictionaryAsync(m => m.Id);
+
+        return Ok(new
+        {
+            iAmSharing = rows.Any(l => l.MemberId == me.Id),
+            lifetimeMinutes = LocationLifetimeMinutes,
+            locations = rows.Select(l =>
+            {
+                names.TryGetValue(l.MemberId, out var p);
+                return new
+                {
+                    memberId = l.MemberId,
+                    alias = p?.Alias,
+                    icon = p?.Icon,
+                    lat = l.Lat,
+                    lng = l.Lng,
+                    accuracyM = l.AccuracyM,
+                    updatedAt = l.UpdatedAt,
+                    ageSeconds = (int)(DateTime.UtcNow - l.UpdatedAt).TotalSeconds
+                };
+            })
         });
     }
 

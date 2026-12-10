@@ -63,5 +63,13 @@ public class NightCleanupService(IServiceScopeFactory scopes, ILogger<NightClean
             .Where(n => n.Status == NightStatus.Ended && n.LastActivityAt < cutoff)
             .ExecuteDeleteAsync(ct);
         if (deleted > 0) log.LogInformation("Deleted {Count} old nights", deleted);
+
+        // 3. Locations do not linger: stale ones go, and so does every one on an ended night
+        await db.Locations
+            .Where(l => l.UpdatedAt < now.AddMinutes(-30))
+            .ExecuteDeleteAsync(ct);
+        await db.Locations
+            .Where(l => db.Nights.Any(n => n.Id == l.NightId && n.Status == NightStatus.Ended))
+            .ExecuteDeleteAsync(ct);
     }
 }
